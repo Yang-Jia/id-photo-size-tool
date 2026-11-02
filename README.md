@@ -38,8 +38,8 @@ Windows 平台的证件照尺寸批量处理工具：把照片拖进窗口，按
 
 ## 下载与使用
 
-1. 前往 [Releases](https://github.com/Yang-Jia/id-photo-size-tool/releases/latest) 下载 `证件照尺寸调整.exe`
-2. 双击运行，无需安装
+1. 前往 [Releases](https://github.com/Yang-Jia/id-photo-size-tool/releases/latest) 下载 `id-photo-size-tool.exe`
+2. 双击运行，无需安装（窗口标题为“证件照尺寸调整”）
 3. 把 1 张或多张照片拖进窗口，或点击“选择文件…”
 4. 选择尺寸（一寸 / 二寸 / 大二寸，或填写自定义像素）
 5. 设置输出目录，或勾选“与源文件同目录”
