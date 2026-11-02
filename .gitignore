@@ -1,0 +1,14 @@
+# 构建产物
+/build/
+/dist/
+*.o
+*.obj
+*.7z
+*.zip
+
+# IDE / 系统
+.vs/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

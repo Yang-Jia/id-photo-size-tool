@@ -1,0 +1,29 @@
+#pragma once
+
+#define IDI_APP 101
+
+#define IDC_BTN_FILES 1001
+#define IDC_LIST 1002
+
+#define IDC_RADIO1 1010
+#define IDC_RADIO2 1011
+#define IDC_RADIO3 1012
+#define IDC_RADIO4 1013
+#define IDC_EDIT_W 1014
+#define IDC_EDIT_H 1015
+
+#define IDC_EDIT_OUT 1020
+#define IDC_BTN_BROWSE 1021
+#define IDC_CHK_SAME 1022
+
+#define IDC_BTN_CLEAR 1030
+#define IDC_BTN_OPEN 1031
+#define IDC_BTN_START 1032
+
+#define IDC_PROGRESS 1040
+#define IDC_STATUS 1041
+#define IDC_LBL_HINT 1042
+
+#define IDC_LBL_W 1050
+#define IDC_LBL_X 1051
+#define IDC_LBL_PX 1052
