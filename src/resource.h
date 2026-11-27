@@ -4,6 +4,7 @@
 
 #define IDC_BTN_FILES 1001
 #define IDC_LIST 1002
+#define IDC_BTN_FOLDER 1003
 
 #define IDC_RADIO1 1010
 #define IDC_RADIO2 1011

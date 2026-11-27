@@ -30,8 +30,17 @@ public class Ui {
 
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $env:TEMP 'phototest\flow'
+$outDir = Join-Path $work '处理后的照片'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 Get-ChildItem -LiteralPath $work -Filter *.jpg | Remove-Item -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+
+$reg = 'HKCU:\Software\PhotoSizeTool'
+if (-not (Test-Path $reg)) { New-Item -Path $reg | Out-Null }
+Set-ItemProperty -Path $reg -Name SameAsSource -Value 1 -Type DWord
+Set-ItemProperty -Path $reg -Name Preset -Value 0 -Type DWord
+Set-ItemProperty -Path $reg -Name CustW -Value 295 -Type DWord
+Set-ItemProperty -Path $reg -Name CustH -Value 413 -Type DWord
 
 $seed = Join-Path $env:TEMP 'phototest\src\big 4000x3000.jpg'
 if (-not (Test-Path -LiteralPath $seed)) { throw 'run tests/test_photo.exe first' }
@@ -103,7 +112,7 @@ Click $hwnd 1032
 Start-Sleep -Seconds 5
 Write-Output "custom_status_ok=$((Text $hwnd 1041).Contains('2'))"
 foreach ($name in @('flow input_320x240.jpg', 'flow second_320x240.jpg')) {
-    $outFile = Join-Path $work $name
+    $outFile = Join-Path $outDir $name
     if (Test-Path -LiteralPath $outFile) {
         $img = [System.Drawing.Image]::FromFile($outFile)
         Write-Output "$name -> $($img.Width)x$($img.Height) @ $($img.HorizontalResolution)dpi"
@@ -116,14 +125,14 @@ Click $hwnd 1032
 Start-Sleep -Seconds 2
 $skipStatus = Text $hwnd 1041
 Write-Output "skip_status_ok=$($skipStatus.Contains('2') -and -not $skipStatus.Contains('成功'))"
-Write-Output "no_duplicate_output=$((Get-ChildItem -LiteralPath $work -Filter 'flow input_320x240*.jpg').Count -eq 1)"
+Write-Output "no_duplicate_output=$((Get-ChildItem -LiteralPath $outDir -Filter 'flow input_320x240*.jpg').Count -eq 1)"
 
 Click $hwnd 1011
 Start-Sleep -Milliseconds 300
 Click $hwnd 1032
 Start-Sleep -Seconds 5
 Write-Output "resize_status_ok=$((Text $hwnd 1041).Contains('2'))"
-Write-Output "resize_output_ok=$(Test-Path -LiteralPath (Join-Path $work 'flow input_2寸.jpg'))"
+Write-Output "resize_output_ok=$(Test-Path -LiteralPath (Join-Path $outDir 'flow input_2寸.jpg'))"
 
 Click $hwnd 1013
 Start-Sleep -Milliseconds 250

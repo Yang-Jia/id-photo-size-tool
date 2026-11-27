@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cwctype>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "photo.h"
@@ -57,25 +58,31 @@ struct Item {
     bool readable;
     int outW;
     int outH;
+    int probedW;
+    int probedH;
     std::wstring outPath;
     std::wstring doneKey;
-    Item() : kind(0), readable(false), outW(0), outH(0) {}
+    Item() : kind(0), readable(false), outW(0), outH(0), probedW(0), probedH(0) {}
 };
 
 struct Job {
     size_t index;
-    std::wstring key;
     std::wstring src;
-    std::wstring outDir;
-    std::wstring label;
-    int w;
-    int h;
-    bool sameDir;
 };
 
 struct WorkerCtx {
     HWND hwnd;
     std::vector<Job> jobs;
+    std::wstring outDir;
+    std::wstring label;
+    std::wstring key;
+    int targetW;
+    int targetH;
+    volatile LONG next;
+    volatile LONG done;
+    volatile LONG active;
+    volatile LONG ok;
+    volatile LONG fail;
 };
 
 struct BtnInfo {
@@ -97,6 +104,7 @@ static HWND g_btnStart = NULL;
 static HWND g_btnOpen = NULL;
 static HWND g_btnClear = NULL;
 static HWND g_btnFiles = NULL;
+static HWND g_btnFolder = NULL;
 static HWND g_radios[4] = {NULL, NULL, NULL, NULL};
 static HWND g_editW = NULL;
 static HWND g_editH = NULL;
@@ -119,9 +127,9 @@ static std::vector<BtnInfo> g_btns;
 static CRITICAL_SECTION g_cs;
 static volatile LONG g_cancel = 0;
 static bool g_running = false;
-static bool g_wasCancelled = false;
 static int g_runTotal = 0;
 static int g_skipCount = 0;
+static std::wstring g_sourceRoot;
 static bool g_dragHover = false;
 static bool g_mouseHover = false;
 static int g_preset = 0;
@@ -198,6 +206,59 @@ static std::wstring StatusText(const Item& it) {
         return buf;
     }
     return it.status;
+}
+
+struct WciHash {
+    size_t operator()(const std::wstring& s) const {
+        size_t h = (size_t)1469598103934665603ULL;
+        for (size_t i = 0; i < s.size(); ++i) {
+            h ^= (size_t)(unsigned)towlower(s[i]);
+            h *= (size_t)1099511628211ULL;
+        }
+        return h;
+    }
+};
+
+struct WciEqual {
+    bool operator()(const std::wstring& a, const std::wstring& b) const {
+        return _wcsicmp(a.c_str(), b.c_str()) == 0;
+    }
+};
+
+static std::wstring TrimDirPath(std::wstring p) {
+    while (p.size() > 3 && (p[p.size() - 1] == L'\\' || p[p.size() - 1] == L'/')) {
+        p.erase(p.size() - 1);
+    }
+    return p;
+}
+
+static std::wstring JoinDirPath(const std::wstring& dir, const std::wstring& name) {
+    if (dir.empty()) return name;
+    std::wstring r = dir;
+    if (r[r.size() - 1] != L'\\' && r[r.size() - 1] != L'/') r += L'\\';
+    r += name;
+    return r;
+}
+
+static bool SameDirPath(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    return _wcsicmp(TrimDirPath(a).c_str(), TrimDirPath(b).c_str()) == 0;
+}
+
+static std::wstring SourceRootForRun() {
+    if (!g_sourceRoot.empty()) return TrimDirPath(g_sourceRoot);
+    if (!g_items.empty()) return DirectoryOf(g_items[0].path);
+    return std::wstring();
+}
+
+static std::wstring ResolveOutputDir(bool same, const std::wstring& chosen) {
+    std::wstring base = SourceRootForRun();
+    std::wstring sub = L"处理后的照片";
+    if (same) {
+        return base.empty() ? sub : JoinDirPath(base, sub);
+    }
+    if (SameDirPath(chosen, base)) return JoinDirPath(chosen, sub);
+    return chosen;
 }
 
 /* ---------------- drawing helpers ---------------- */
@@ -299,7 +360,7 @@ static void PaintWindow(HWND h) {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     tr.top = g_dropRect.top + S(102);
     tr.bottom = tr.top + S(22);
-    TextOutRect(mem, L"支持 JPG / PNG / BMP / GIF / TIFF，可一次拖入多张", tr, g_font,
+    TextOutRect(mem, L"支持 JPG / PNG / BMP / GIF / TIFF，可拖入文件或文件夹", tr, g_font,
                 hover ? RGB(52, 110, 196) : kMuted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT cr;
@@ -428,9 +489,10 @@ static void SetRowStatus(int row) {
     if (row < 0 || row >= (int)g_items.size()) return;
     EnterCriticalSection(&g_cs);
     std::wstring st = StatusText(g_items[row]);
+    std::wstring dims = g_items[row].dims;
     LeaveCriticalSection(&g_cs);
+    ListView_SetItemText(g_list, row, 1, (LPWSTR)dims.c_str());
     ListView_SetItemText(g_list, row, 2, (LPWSTR)st.c_str());
-    ListView_RedrawItems(g_list, row, row);
 }
 
 static void RebuildList() {
@@ -449,50 +511,115 @@ static void RebuildList() {
     }
 }
 
-static void AddFiles(const std::vector<std::wstring>& paths) {
+struct AddEntry {
+    std::wstring path;
+    bool probe;
+};
+
+static void CollectFolderImages(const std::wstring& dir, int depth, std::vector<AddEntry>& out,
+                                std::unordered_set<std::wstring, WciHash, WciEqual>& seen) {
+    if (depth > 64) return;
+    std::wstring pattern = JoinDirPath(dir, L"*");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring full = JoinDirPath(dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (_wcsicmp(fd.cFileName, L"处理后的照片") == 0) continue;
+            CollectFolderImages(full, depth + 1, out, seen);
+        } else {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (!IsImageExt(fd.cFileName)) continue;
+            if (seen.insert(full).second) {
+                AddEntry e;
+                e.path = full;
+                e.probe = false;
+                out.push_back(e);
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void AddPaths(const std::vector<std::wstring>& paths) {
     if (g_running) return;
-    int added = 0;
+    if (paths.empty()) return;
+
+    std::unordered_set<std::wstring, WciHash, WciEqual> seen;
+    for (size_t i = 0; i < g_items.size(); ++i) seen.insert(g_items[i].path);
+
+    std::vector<AddEntry> entries;
+    int folders = 0;
     int skipped = 0;
     for (size_t i = 0; i < paths.size(); ++i) {
         const std::wstring& p = paths[i];
         DWORD attr = GetFileAttributesW(p.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (attr == INVALID_FILE_ATTRIBUTES) {
             ++skipped;
             continue;
         }
-        if (!IsImageExt(FileNameOf(p))) {
-            ++skipped;
-            continue;
-        }
-        bool dup = false;
-        for (size_t j = 0; j < g_items.size(); ++j) {
-            if (_wcsicmp(g_items[j].path.c_str(), p.c_str()) == 0) {
-                dup = true;
-                break;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            ++folders;
+            if (g_sourceRoot.empty()) g_sourceRoot = TrimDirPath(p);
+            CollectFolderImages(TrimDirPath(p), 0, entries, seen);
+        } else {
+            if (!IsImageExt(FileNameOf(p))) {
+                ++skipped;
+                continue;
             }
+            if (!seen.insert(p).second) {
+                ++skipped;
+                continue;
+            }
+            if (g_sourceRoot.empty()) g_sourceRoot = DirectoryOf(p);
+            AddEntry e;
+            e.path = p;
+            e.probe = true;
+            entries.push_back(e);
         }
-        if (dup) {
-            ++skipped;
-            continue;
-        }
+    }
 
+    if (entries.empty()) {
+        if (skipped > 0) {
+            SetWindowTextW(g_status, L"未添加照片（已跳过重复、非图片或无法访问的项目）");
+        } else {
+            SetWindowTextW(g_status, L"未找到可添加的照片");
+        }
+        return;
+    }
+
+    SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+    int added = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const std::wstring& p = entries[i].path;
         Item it;
         it.path = p;
         it.name = FileNameOf(p);
-        int iw = 0, ih = 0;
-        if (ProbeImageSize(p, &iw, &ih)) {
-            it.dims = FormatDims(iw, ih);
+        if (entries[i].probe) {
+            int iw = 0, ih = 0;
+            if (ProbeImageSize(p, &iw, &ih)) {
+                it.dims = FormatDims(iw, ih);
+                it.probedW = iw;
+                it.probedH = ih;
+                it.readable = true;
+                it.status = L"待处理";
+                it.kind = 0;
+            } else {
+                it.dims = L"—";
+                it.readable = false;
+                it.status = L"无法读取";
+                it.kind = 2;
+            }
+        } else {
+            it.dims = L"—";
             it.readable = true;
             it.status = L"待处理";
             it.kind = 0;
-        } else {
-            it.dims = L"—";
-            it.readable = false;
-            it.status = L"无法读取";
-            it.kind = 2;
         }
         g_items.push_back(it);
-
         int row = (int)g_items.size() - 1;
         LVITEMW lv;
         ZeroMemory(&lv, sizeof(lv));
@@ -505,15 +632,16 @@ static void AddFiles(const std::vector<std::wstring>& paths) {
         ListView_SetItemText(g_list, row, 2, (LPWSTR)g_items[row].status.c_str());
         ++added;
     }
+    SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_list, NULL, TRUE);
+    if (added > 0) ListView_EnsureVisible(g_list, (int)g_items.size() - 1, FALSE);
 
-    wchar_t msg[192];
-    if (added > 0) {
-        wsprintfW(msg, L"已添加 %d 张，共 %d 张照片", added, (int)g_items.size());
-        ListView_EnsureVisible(g_list, (int)g_items.size() - 1, FALSE);
-    } else if (skipped > 0) {
-        wsprintfW(msg, L"未添加新照片（已跳过重复或非图片文件）");
+    wchar_t msg[256];
+    if (folders > 0) {
+        wsprintfW(msg, L"已添加 %d 张（%d 个文件夹），共 %d 张", added, folders,
+                  (int)g_items.size());
     } else {
-        wsprintfW(msg, L"未添加新照片");
+        wsprintfW(msg, L"已添加 %d 张，共 %d 张照片", added, (int)g_items.size());
     }
     SetWindowTextW(g_status, msg);
 }
@@ -529,6 +657,7 @@ static void DeleteSelectedItems() {
             g_items.erase(g_items.begin() + sel[k]);
         }
     }
+    if (g_items.empty()) g_sourceRoot.clear();
     RebuildList();
     wchar_t msg[96];
     wsprintfW(msg, L"共 %d 张照片", (int)g_items.size());
@@ -598,7 +727,7 @@ static void ChooseImageFiles() {
             p += name.size() + 1;
         }
     }
-    AddFiles(files);
+    AddPaths(files);
 }
 
 static void LoadSettings(std::wstring& outDir, DWORD& same, DWORD& preset, DWORD& cw, DWORD& ch) {
@@ -685,7 +814,7 @@ static void UpdateSameState() {
             GetWindowTextW(g_editOut, b, 1024);
             if (b[0]) g_savedOutDir = b;
         }
-        SetWindowTextW(g_editOut, L"与源文件相同的文件夹");
+        SetWindowTextW(g_editOut, L"源文件夹\\处理后的照片");
         g_placeholder = true;
     } else {
         SetWindowTextW(g_editOut, g_savedOutDir.c_str());
@@ -726,6 +855,7 @@ static bool GetTargetSize(int* w, int* h, std::wstring* label) {
 
 static void SetControlsEnabled(bool en) {
     EnableWindow(g_btnFiles, en ? TRUE : FALSE);
+    EnableWindow(g_btnFolder, en ? TRUE : FALSE);
     EnableWindow(g_list, en ? TRUE : FALSE);
     EnableWindow(g_btnClear, en ? TRUE : FALSE);
     for (int i = 0; i < 4; ++i) EnableWindow(g_radios[i], en ? TRUE : FALSE);
@@ -742,69 +872,78 @@ static void SetControlsEnabled(bool en) {
 
 static DWORD WINAPI WorkerProc(LPVOID param) {
     WorkerCtx* ctx = (WorkerCtx*)param;
-    int ok = 0;
-    int fail = 0;
-    size_t n = ctx->jobs.size();
-    for (size_t i = 0; i < n; ++i) {
-        if (InterlockedCompareExchange(&g_cancel, 0, 0) == 1) {
-            EnterCriticalSection(&g_cs);
-            for (size_t j = i; j < n; ++j) {
-                size_t idx = ctx->jobs[j].index;
-                if (g_items[idx].kind == 0) {
-                    g_items[idx].status = L"已取消";
-                }
-            }
-            LeaveCriticalSection(&g_cs);
-            for (size_t j = i; j < n; ++j) {
-                PostMessageW(ctx->hwnd, WM_APP_ITEMDONE, (WPARAM)ctx->jobs[j].index, 0);
-            }
-            g_wasCancelled = true;
-            break;
-        }
-        const Job& job = ctx->jobs[i];
-        PostMessageW(ctx->hwnd, WM_APP_CURRENT, (WPARAM)i, (LPARAM)job.index);
-        std::wstring dir = job.sameDir ? DirectoryOf(job.src) : job.outDir;
-        PhotoResult r = ProcessPhoto(job.src, dir, job.w, job.h, job.label);
+    for (;;) {
+        LONG slot = InterlockedIncrement(&ctx->next) - 1;
+        if (slot >= (LONG)ctx->jobs.size()) break;
+        if (InterlockedCompareExchange(&g_cancel, 0, 0) == 1) break;
 
+        const Job& job = ctx->jobs[(size_t)slot];
+        LONG before = InterlockedCompareExchange(&ctx->done, 0, 0);
+        PostMessageW(ctx->hwnd, WM_APP_CURRENT, (WPARAM)job.index, (LPARAM)before);
+
+        PhotoResult r =
+            ProcessPhoto(job.src, ctx->outDir, ctx->targetW, ctx->targetH, ctx->label);
         EnterCriticalSection(&g_cs);
         Item& item = g_items[job.index];
         if (r.ok) {
             item.kind = 1;
             item.outW = r.outW;
             item.outH = r.outH;
+            if (r.srcW > 0 && r.srcH > 0) {
+                item.dims = FormatDims(r.srcW, r.srcH);
+                item.probedW = r.srcW;
+                item.probedH = r.srcH;
+            }
             item.outPath = r.outPath;
             item.status = L"完成";
-            item.doneKey = job.key;
-            ++ok;
+            item.doneKey = ctx->key;
+            InterlockedIncrement(&ctx->ok);
         } else {
             item.kind = 2;
             item.status = r.error;
-            ++fail;
+            InterlockedIncrement(&ctx->fail);
         }
         LeaveCriticalSection(&g_cs);
 
-        PostMessageW(ctx->hwnd, WM_APP_ITEMDONE, (WPARAM)job.index, (LPARAM)(i + 1));
+        LONG after = InterlockedIncrement(&ctx->done);
+        PostMessageW(ctx->hwnd, WM_APP_ITEMDONE, (WPARAM)job.index, (LPARAM)after);
     }
-    delete ctx;
-    PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)ok, (LPARAM)fail);
+
+    if (InterlockedDecrement(&ctx->active) == 0) {
+        int ok = (int)InterlockedCompareExchange(&ctx->ok, 0, 0);
+        int fail = (int)InterlockedCompareExchange(&ctx->fail, 0, 0);
+        HWND hwnd = ctx->hwnd;
+        delete ctx;
+        PostMessageW(hwnd, WM_APP_DONE, (WPARAM)ok, (LPARAM)fail);
+    }
     return 0;
 }
 
 static void FinishRun(int ok, int fail) {
     g_running = false;
+    bool cancelled = InterlockedCompareExchange(&g_cancel, 0, 0) == 1;
     SetControlsEnabled(true);
     SetStartButton(false);
-    if (!g_wasCancelled) SendMessageW(g_progress, PBM_SETPOS, (WPARAM)g_runTotal, 0);
+    if (!cancelled) SendMessageW(g_progress, PBM_SETPOS, (WPARAM)g_runTotal, 0);
+
+    if (cancelled) {
+        EnterCriticalSection(&g_cs);
+        for (size_t i = 0; i < g_items.size(); ++i) {
+            if (g_items[i].kind == 0) g_items[i].status = L"已取消";
+        }
+        LeaveCriticalSection(&g_cs);
+        for (int i = 0; i < (int)g_items.size(); ++i) SetRowStatus(i);
+    }
 
     wchar_t msg[256];
-    if (g_wasCancelled) {
+    if (cancelled) {
         wsprintfW(msg, L"已取消：成功 %d 张，失败 %d 张，跳过 %d 张", ok, fail, g_skipCount);
     } else {
         wsprintfW(msg, L"处理完成：成功 %d 张，失败 %d 张，跳过 %d 张", ok, fail, g_skipCount);
     }
     SetWindowTextW(g_status, msg);
 
-    if (fail > 0 && !g_wasCancelled) {
+    if (fail > 0 && !cancelled) {
         std::wstring s = L"以下文件未能处理成功：\r\n";
         int cnt = 0;
         EnterCriticalSection(&g_cs);
@@ -844,25 +983,31 @@ static void StartProcessing() {
     }
 
     bool same = SendMessageW(g_chkSame, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    std::wstring outDir;
+    std::wstring chosen;
     if (!same) {
         wchar_t b[1024];
         GetWindowTextW(g_editOut, b, 1024);
-        outDir = b;
-        if (outDir.empty()) {
+        chosen = b;
+        if (chosen.empty()) {
             MessageBoxW(g_hwnd, L"请先选择输出目录。", L"缺少输出目录", MB_ICONWARNING);
             return;
         }
-        if (!EnsureDirectory(outDir)) {
-            MessageBoxW(g_hwnd, L"无法创建输出目录，请检查路径与权限。", L"输出目录无效",
-                        MB_ICONWARNING);
-            return;
-        }
-        g_savedOutDir = outDir;
+        g_savedOutDir = chosen;
     }
 
-    std::wstring key = label + L"|" + FormatDims(tw, th) + L"|";
-    key += same ? std::wstring(L"same") : outDir;
+    std::wstring outDir = ResolveOutputDir(same, chosen);
+    if (outDir.empty()) {
+        MessageBoxW(g_hwnd, L"无法确定输出目录，请先添加照片。", L"输出目录无效",
+                    MB_ICONWARNING);
+        return;
+    }
+    if (!EnsureDirectory(outDir)) {
+        MessageBoxW(g_hwnd, L"无法创建输出目录，请检查路径与权限。", L"输出目录无效",
+                    MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring key = label + L"|" + FormatDims(tw, th) + L"|" + outDir;
 
     int pending = 0;
     int skipped = 0;
@@ -891,27 +1036,49 @@ static void StartProcessing() {
         return;
     }
 
+    SetWindowTextW(g_status, L"正在读取图片信息…");
+    double perJobMB = 96.0;
+    for (size_t i = 0; i < g_items.size(); ++i) {
+        Item& it = g_items[i];
+        if (it.kind != 0) continue;
+        if (it.probedW <= 0 || it.probedH <= 0) {
+            int iw = 0, ih = 0;
+            if (ProbeImageSize(it.path, &iw, &ih)) {
+                it.probedW = iw;
+                it.probedH = ih;
+                it.dims = FormatDims(iw, ih);
+            }
+        }
+        if (it.probedW > 0 && it.probedH > 0) {
+            double mb = (double)it.probedW * (double)it.probedH * 10.0 / (1024.0 * 1024.0);
+            if (mb > perJobMB) perJobMB = mb;
+        }
+    }
+
     for (int i = 0; i < (int)g_items.size(); ++i) SetRowStatus(i);
 
     WorkerCtx* ctx = new WorkerCtx();
     ctx->hwnd = g_hwnd;
+    ctx->outDir = outDir;
+    ctx->label = label;
+    ctx->key = key;
+    ctx->targetW = tw;
+    ctx->targetH = th;
+    ctx->next = 0;
+    ctx->done = 0;
+    ctx->active = 0;
+    ctx->ok = 0;
+    ctx->fail = 0;
     for (size_t i = 0; i < g_items.size(); ++i) {
         if (g_items[i].kind != 0) continue;
         Job job;
         job.index = i;
-        job.key = key;
         job.src = g_items[i].path;
-        job.outDir = outDir;
-        job.label = label;
-        job.w = tw;
-        job.h = th;
-        job.sameDir = same;
         ctx->jobs.push_back(job);
     }
 
     InterlockedExchange(&g_cancel, 0);
     g_running = true;
-    g_wasCancelled = false;
     g_runTotal = pending;
     g_skipCount = skipped;
     SendMessageW(g_progress, PBM_SETRANGE32, 0, (LPARAM)pending);
@@ -920,27 +1087,55 @@ static void StartProcessing() {
     SetStartButton(true);
     SetWindowTextW(g_status, L"正在处理…");
 
-    HANDLE hThread = CreateThread(NULL, 0, WorkerProc, ctx, 0, NULL);
-    if (hThread != NULL) {
-        CloseHandle(hThread);
-    } else {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const double budgetMB = 1100.0;
+    int byMem = (int)(budgetMB / perJobMB);
+    if (byMem < 1) byMem = 1;
+    int threads = (int)si.dwNumberOfProcessors;
+    if (threads < 2 && pending > 1) threads = 2;
+    if (threads > 8) threads = 8;
+    if (threads > byMem) threads = byMem;
+    if (threads > pending) threads = pending;
+    if (threads < 1) threads = 1;
+
+    std::vector<HANDLE> workers;
+    workers.reserve((size_t)threads);
+    for (int i = 0; i < threads; ++i) {
+        HANDLE h = CreateThread(NULL, 0, WorkerProc, ctx, CREATE_SUSPENDED, NULL);
+        if (h != NULL) workers.push_back(h);
+    }
+    if (workers.empty()) {
         delete ctx;
+        EnterCriticalSection(&g_cs);
+        for (size_t i = 0; i < g_items.size(); ++i) {
+            if (g_items[i].kind == 0) {
+                g_items[i].kind = 2;
+                g_items[i].status = L"无法创建处理线程";
+            }
+        }
+        LeaveCriticalSection(&g_cs);
         FinishRun(0, pending);
+        return;
+    }
+    ctx->active = (LONG)workers.size();
+    for (size_t i = 0; i < workers.size(); ++i) {
+        ResumeThread(workers[i]);
+        CloseHandle(workers[i]);
     }
 }
 
 static void OpenOutputDir() {
     bool same = SendMessageW(g_chkSame, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    std::wstring dir;
-    if (same) {
-        if (!g_items.empty()) dir = DirectoryOf(g_items[0].path);
-    } else {
+    std::wstring chosen;
+    if (!same) {
         wchar_t b[1024];
         GetWindowTextW(g_editOut, b, 1024);
-        dir = b;
+        chosen = b;
     }
+    std::wstring dir = ResolveOutputDir(same, chosen);
     if (dir.empty()) {
-        MessageBoxW(g_hwnd, L"请先选择输出目录。", L"提示", MB_ICONINFORMATION);
+        MessageBoxW(g_hwnd, L"请先选择输出目录或添加照片。", L"提示", MB_ICONINFORMATION);
         return;
     }
     EnsureDirectory(dir);
@@ -1018,7 +1213,7 @@ public:
                 }
             }
             GlobalUnlock(medium.hGlobal);
-            AddFiles(files);
+            AddPaths(files);
         }
         ReleaseStgMedium(&medium);
         return S_OK;
@@ -1045,12 +1240,15 @@ static void CreateUi(HWND h) {
     g_dropRect.right = S(760);
     g_dropRect.bottom = S(166);
 
-    g_btnFiles = MakeCtrl(h, L"BUTTON", L"选择文件…", BS_OWNERDRAW | WS_TABSTOP, 20, 174, 118, 32,
+    g_btnFiles = MakeCtrl(h, L"BUTTON", L"选择文件…", BS_OWNERDRAW | WS_TABSTOP, 20, 174, 110, 32,
                           IDC_BTN_FILES, g_fontBtn);
     TrackButton(g_btnFiles, false, false);
+    g_btnFolder = MakeCtrl(h, L"BUTTON", L"选择文件夹…", BS_OWNERDRAW | WS_TABSTOP, 138, 174, 124,
+                           32, IDC_BTN_FOLDER, g_fontBtn);
+    TrackButton(g_btnFolder, false, false);
 
-    MakeCtrl(h, L"STATIC", L"也可以把照片拖到窗口任意位置", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE,
-             150, 178, 300, 24, IDC_LBL_HINT, g_font);
+    MakeCtrl(h, L"STATIC", L"可直接拖入文件夹（自动递归）", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE,
+             274, 178, 330, 24, IDC_LBL_HINT, g_font);
 
     g_list = MakeCtrl(h, WC_LISTVIEWW, L"",
                       LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 20,
@@ -1111,7 +1309,7 @@ static void CreateUi(HWND h) {
     g_btnBrowse = MakeCtrl(h, L"BUTTON", L"浏览…", BS_OWNERDRAW | WS_TABSTOP, 530, 578, 88, 28,
                            IDC_BTN_BROWSE, g_fontBtn);
     TrackButton(g_btnBrowse, false, false);
-    g_chkSame = MakeCtrl(h, L"BUTTON", L"与源文件同目录", BS_AUTOCHECKBOX | WS_TABSTOP, 628, 578,
+    g_chkSame = MakeCtrl(h, L"BUTTON", L"存到源文件夹", BS_AUTOCHECKBOX | WS_TABSTOP, 628, 578,
                          136, 28, IDC_CHK_SAME, g_font);
 
     g_progress = MakeCtrl(h, PROGRESS_CLASSW, L"", 0, 20, 620, 470, 16, IDC_PROGRESS, g_font);
@@ -1188,6 +1386,7 @@ static void HandleListNotify(LPARAM lParam, int* handled) {
         } else if (cmd == 3) {
             if (!g_running) {
                 g_items.clear();
+                g_sourceRoot.clear();
                 ListView_DeleteAllItems(g_list);
                 SetWindowTextW(g_status, L"列表已清空");
             }
@@ -1326,7 +1525,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) 
         DragFinish(drop);
         g_dragHover = false;
         InvalidateRect(h, &g_dropRect, FALSE);
-        AddFiles(files);
+        AddPaths(files);
         return 0;
     }
 
@@ -1365,11 +1564,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) 
         case IDC_BTN_CLEAR:
             if (!g_running) {
                 g_items.clear();
+                g_sourceRoot.clear();
                 ListView_DeleteAllItems(g_list);
                 SetWindowTextW(g_status, L"列表已清空");
                 SendMessageW(g_progress, PBM_SETPOS, 0, 0);
             }
             return 0;
+        case IDC_BTN_FOLDER: {
+            std::wstring dir;
+            if (PickFolder(h, dir)) {
+                std::vector<std::wstring> paths;
+                paths.push_back(dir);
+                AddPaths(paths);
+            }
+            return 0;
+        }
         case IDC_BTN_OPEN:
             OpenOutputDir();
             return 0;
@@ -1388,15 +1597,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_APP_CURRENT: {
-        size_t ordinal = (size_t)wParam;
-        size_t idx = (size_t)lParam;
+        size_t idx = (size_t)wParam;
+        int done = (int)lParam;
         EnterCriticalSection(&g_cs);
         std::wstring name = (idx < g_items.size()) ? g_items[idx].name : L"";
         LeaveCriticalSection(&g_cs);
         wchar_t msg[320];
-        wsprintfW(msg, L"正在处理 %d/%d：%s", (int)ordinal + 1, g_runTotal, name.c_str());
+        wsprintfW(msg, L"正在处理 %d/%d：%s", done + 1, g_runTotal, name.c_str());
         SetWindowTextW(g_status, msg);
-        SendMessageW(g_progress, PBM_SETPOS, (WPARAM)ordinal, 0);
+        SendMessageW(g_progress, PBM_SETPOS, (WPARAM)done, 0);
         return 0;
     }
 
@@ -1524,7 +1733,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         std::vector<std::wstring> files;
         for (int i = 1; i < argc; ++i) files.push_back(argv[i]);
         LocalFree(argv);
-        if (!files.empty()) AddFiles(files);
+        if (!files.empty()) AddPaths(files);
     }
 
     MSG msg;

@@ -1,6 +1,7 @@
 #include "photo.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include <objidl.h>
@@ -150,6 +151,9 @@ static Bitmap* LoadOriented(const std::wstring& path, std::wstring* err) {
         return NULL;
     }
 
+    UINT orient = ReadOrientation(raw);
+    if (orient == 1) return raw;
+
     Bitmap* img = new Bitmap(w, h, PixelFormat32bppARGB);
     if (img == NULL || img->GetLastStatus() != Ok) {
         delete img;
@@ -163,7 +167,6 @@ static Bitmap* LoadOriented(const std::wstring& path, std::wstring* err) {
         g.DrawImage(raw, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel);
     }
 
-    UINT orient = ReadOrientation(raw);
     delete raw;
 
     RotateFlipType rt = OrientationToRotateFlip(orient);
@@ -247,6 +250,160 @@ static bool ScalePadded(Bitmap* src, int tw, int th, InterpolationMode mode, boo
     *out = dst;
     return true;
 }
+static void ComputeCropRect(int sw, int sh, int tw, int th, int* cx, int* cy, int* cw,
+                            int* ch) {
+    double targetRatio = (double)tw / (double)th;
+    double srcRatio = (double)sw / (double)sh;
+    if (srcRatio > targetRatio) {
+        *ch = sh;
+        *cw = (int)((double)sh * targetRatio + 0.5);
+        if (*cw < 1) *cw = 1;
+        if (*cw > sw) *cw = sw;
+        *cx = (sw - *cw) / 2;
+        *cy = 0;
+    } else {
+        *cw = sw;
+        *ch = (int)((double)sw / targetRatio + 0.5);
+        if (*ch < 1) *ch = 1;
+        if (*ch > sh) *ch = sh;
+        *cx = 0;
+        *cy = (sh - *ch) / 2;
+    }
+}
+
+static bool ResampleAreaBox(Bitmap* src, int cx, int cy, int cw, int ch, Bitmap* dst, int tw,
+                            int th) {
+    PixelFormat pf = src->GetPixelFormat();
+    Bitmap* work = src;
+    Bitmap* converted = NULL;
+    if (pf != PixelFormat24bppRGB && pf != PixelFormat32bppARGB) {
+        int w = (int)src->GetWidth();
+        int h = (int)src->GetHeight();
+        converted = new Bitmap(w, h, PixelFormat32bppARGB);
+        if (converted == NULL || converted->GetLastStatus() != Ok) {
+            delete converted;
+            return false;
+        }
+        {
+            Graphics g(converted);
+            g.SetCompositingMode(CompositingModeSourceCopy);
+            g.DrawImage(src, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel);
+        }
+        work = converted;
+        pf = PixelFormat32bppARGB;
+    }
+
+    BitmapData sd;
+    ZeroMemory(&sd, sizeof(sd));
+    Rect srcRect(0, 0, (INT)work->GetWidth(), (INT)work->GetHeight());
+    if (work->LockBits(&srcRect, ImageLockModeRead, pf, &sd) != Ok) {
+        delete converted;
+        return false;
+    }
+
+    BitmapData dd;
+    ZeroMemory(&dd, sizeof(dd));
+    Rect dstRect(0, 0, tw, th);
+    if (dst->LockBits(&dstRect, ImageLockModeWrite, PixelFormat24bppRGB, &dd) != Ok) {
+        work->UnlockBits(&sd);
+        delete converted;
+        return false;
+    }
+
+    const int bpp = (pf == PixelFormat32bppARGB) ? 4 : 3;
+    const BYTE* sbase = (const BYTE*)sd.Scan0;
+    const int sstride = sd.Stride;
+    BYTE* dbase = (BYTE*)dd.Scan0;
+    const int dstride = dd.Stride;
+    for (int y = 0; y < th; ++y) {
+        double fy0 = (double)cy + (double)y * (double)ch / (double)th;
+        double fy1 = (double)cy + (double)(y + 1) * (double)ch / (double)th;
+        int iy0 = (int)std::floor(fy0);
+        int iy1 = (int)std::ceil(fy1);
+        if (iy0 < cy) iy0 = cy;
+        if (iy1 > cy + ch) iy1 = cy + ch;
+        BYTE* drow = dbase + (size_t)y * dstride;
+        for (int x = 0; x < tw; ++x) {
+            double fx0 = (double)cx + (double)x * (double)cw / (double)tw;
+            double fx1 = (double)cx + (double)(x + 1) * (double)cw / (double)tw;
+            int ix0 = (int)std::floor(fx0);
+            int ix1 = (int)std::ceil(fx1);
+            if (ix0 < cx) ix0 = cx;
+            if (ix1 > cx + cw) ix1 = cx + cw;
+
+            double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0, wsum = 0.0;
+            for (int sy = iy0; sy < iy1; ++sy) {
+                double wy;
+                if (iy1 - iy0 == 1) {
+                    wy = fy1 - fy0;
+                } else if (sy == iy0) {
+                    wy = std::min(fy1, (double)sy + 1.0) - fy0;
+                } else if (sy == iy1 - 1) {
+                    wy = fy1 - std::max(fy0, (double)sy);
+                } else {
+                    wy = 1.0;
+                }
+                const BYTE* row = sbase + (size_t)sy * sstride;
+                for (int sx = ix0; sx < ix1; ++sx) {
+                    double wx;
+                    if (ix1 - ix0 == 1) {
+                        wx = fx1 - fx0;
+                    } else if (sx == ix0) {
+                        wx = std::min(fx1, (double)sx + 1.0) - fx0;
+                    } else if (sx == ix1 - 1) {
+                        wx = fx1 - std::max(fx0, (double)sx);
+                    } else {
+                        wx = 1.0;
+                    }
+                    double w = wx * wy;
+                    wsum += w;
+                    const BYTE* p = row + (size_t)sx * bpp;
+                    if (bpp == 4) {
+                        double a = (double)p[3];
+                        sa += a * w;
+                        sr += (double)p[2] * a * w;
+                        sg += (double)p[1] * a * w;
+                        sb += (double)p[0] * a * w;
+                    } else {
+                        sb += (double)p[0] * w;
+                        sg += (double)p[1] * w;
+                        sr += (double)p[2] * w;
+                    }
+                }
+            }
+            if (wsum < 1e-9) wsum = 1.0;
+            double rr, gg, bb;
+            if (bpp == 4) {
+                rr = (sr + (wsum - sa) * 255.0) / wsum;
+                gg = (sg + (wsum - sa) * 255.0) / wsum;
+                bb = (sb + (wsum - sa) * 255.0) / wsum;
+            } else {
+                rr = sr / wsum;
+                gg = sg / wsum;
+                bb = sb / wsum;
+            }
+            int ir = (int)(rr + 0.5);
+            int ig = (int)(gg + 0.5);
+            int ib = (int)(bb + 0.5);
+            if (ir < 0) ir = 0;
+            if (ir > 255) ir = 255;
+            if (ig < 0) ig = 0;
+            if (ig > 255) ig = 255;
+            if (ib < 0) ib = 0;
+            if (ib > 255) ib = 255;
+            BYTE* dp = drow + (size_t)x * 3;
+            dp[0] = (BYTE)ib;
+            dp[1] = (BYTE)ig;
+            dp[2] = (BYTE)ir;
+        }
+    }
+
+    dst->UnlockBits(&dd);
+    work->UnlockBits(&sd);
+    delete converted;
+    return true;
+}
+
 static bool DoResize(Bitmap* img, int tw, int th, Bitmap** outBmp, std::wstring* err) {
     int sw = (int)img->GetWidth();
     int sh = (int)img->GetHeight();
@@ -358,13 +515,27 @@ static std::wstring UniquePath(const std::wstring& dir, const std::wstring& stem
         base += L'\\';
     }
     base += stem + L"_" + label;
-    std::wstring p = base + L".jpg";
-    for (int i = 2; FileExistsWImpl(p) && i < 10000; ++i) {
-        wchar_t num[32];
-        wsprintfW(num, L"(%d)", i);
-        p = base + num + L".jpg";
+    for (int i = 1; i < 100000; ++i) {
+        std::wstring p;
+        if (i == 1) {
+            p = base + L".jpg";
+        } else {
+            wchar_t num[32];
+            wsprintfW(num, L"(%d)", i);
+            p = base + num + L".jpg";
+        }
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return p;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+            return p;
+        }
     }
-    return p;
+    return base + L".jpg";
 }
 
 PhotoResult ProcessPhoto(const std::wstring& srcPath, const std::wstring& outDir, int targetW,
@@ -386,13 +557,36 @@ PhotoResult ProcessPhoto(const std::wstring& srcPath, const std::wstring& outDir
         return r;
     }
 
+    int sw = (int)img->GetWidth();
+    int sh = (int)img->GetHeight();
+    r.srcW = sw;
+    r.srcH = sh;
+
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    ComputeCropRect(sw, sh, targetW, targetH, &cx, &cy, &cw, &ch);
+
     Bitmap* outBmp = NULL;
-    bool ok = DoResize(img, targetW, targetH, &outBmp, &err);
-    delete img;
-    if (!ok) {
-        r.error = err;
-        return r;
+    if (cw >= targetW && ch >= targetH) {
+        outBmp = new Bitmap(targetW, targetH, PixelFormat24bppRGB);
+        if (outBmp == NULL || outBmp->GetLastStatus() != Ok) {
+            delete outBmp;
+            outBmp = NULL;
+        } else if (!ResampleAreaBox(img, cx, cy, cw, ch, outBmp, targetW, targetH)) {
+            delete outBmp;
+            outBmp = NULL;
+        } else {
+            outBmp->SetResolution(300.0f, 300.0f);
+        }
     }
+    if (outBmp == NULL) {
+        std::wstring err2;
+        if (!DoResize(img, targetW, targetH, &outBmp, &err2)) {
+            delete img;
+            r.error = err2;
+            return r;
+        }
+    }
+    delete img;
 
     if (!EnsureDirectory(outDir)) {
         delete outBmp;
@@ -412,6 +606,7 @@ PhotoResult ProcessPhoto(const std::wstring& srcPath, const std::wstring& outDir
 
     Status st = outBmp->Save(outPath.c_str(), &g_jpegClsid, &ep);
     if (st != Ok) {
+        DeleteFileW(outPath.c_str());
         delete outBmp;
         r.error = L"保存失败（目录不可写或文件被占用）";
         return r;

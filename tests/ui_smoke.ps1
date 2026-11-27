@@ -34,8 +34,15 @@ public class NativeUi {
 
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $env:TEMP 'phototest\ui'
+$outDir = Join-Path $work '处理后的照片'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 Get-ChildItem -LiteralPath $work -Filter *.jpg | Remove-Item -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+
+$reg = 'HKCU:\Software\PhotoSizeTool'
+if (-not (Test-Path $reg)) { New-Item -Path $reg | Out-Null }
+Set-ItemProperty -Path $reg -Name SameAsSource -Value 1 -Type DWord
+Set-ItemProperty -Path $reg -Name Preset -Value 0 -Type DWord
 
 $seed = Join-Path $env:TEMP 'phototest\src\big 4000x3000.jpg'
 if (-not (Test-Path -LiteralPath $seed)) { throw 'run tests/test_photo.exe first' }
@@ -83,7 +90,7 @@ Start-Sleep -Seconds 4
 $size = Capture (Join-Path $root 'build\ui_after.png')
 Write-Output "after=$($size[0])x$($size[1])"
 
-$out = Join-Path $work 'ui input_1寸.jpg'
+$out = Join-Path $outDir 'ui input_1寸.jpg'
 Write-Output "output_exists=$(Test-Path -LiteralPath $out)"
 if (Test-Path -LiteralPath $out) {
     $img = [System.Drawing.Image]::FromFile($out)

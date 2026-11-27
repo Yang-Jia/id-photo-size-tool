@@ -13,7 +13,9 @@ struct PhotoResult {
     std::wstring outPath;
     int outW;
     int outH;
-    PhotoResult() : ok(false), cancelled(false), outW(0), outH(0) {}
+    int srcW;
+    int srcH;
+    PhotoResult() : ok(false), cancelled(false), outW(0), outH(0), srcW(0), srcH(0) {}
 };
 
 bool ProbeImageSize(const std::wstring& path, int* w, int* h);
